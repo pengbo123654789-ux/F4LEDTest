@@ -24,6 +24,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include <stdio.h>
 
 /* USER CODE END Includes */
 
@@ -45,6 +46,24 @@
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
+/* Encoder */
+static int32_t  raw_prev       = 0;
+static int32_t  pending_delta  = 0;
+static uint32_t last_edge      = 0;
+static int32_t  enc_count      = 0;
+static uint8_t  enc_flash      = 0;
+static uint32_t enc_flash_start = 0;
+
+/* Photoelectric sensor (PB4) */
+static uint8_t  pb_last        = 1;  /* pulled high, idle = 1 */
+static int32_t  pb_count       = 0;
+static uint8_t  pb_triggered   = 0;
+static uint32_t pb_trigger_time = 0;
+
+/* F10 heartbeat (2s period, 100ms ON) */
+static uint32_t hb_timer       = 0;
+static uint8_t  hb_on          = 0;
+static uint32_t hb_on_start    = 0;
 
 /* USER CODE END PV */
 
@@ -91,17 +110,128 @@ int main(void)
   MX_TIM2_Init();
   MX_UART4_Init();
   /* USER CODE BEGIN 2 */
-  HAL_GPIO_WritePin(GPIOF,GPIO_PIN_9,GPIO_PIN_RESET);
-  HAL_GPIO_WritePin(GPIOF,GPIO_PIN_10,GPIO_PIN_SET);
+  HAL_TIM_Encoder_Start(&htim2, TIM_CHANNEL_ALL);
+  raw_prev = (int32_t)__HAL_TIM_GET_COUNTER(&htim2);
+
+  /* PB4: photoelectric sensor input, pull-up, falling edge = active */
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  GPIO_InitTypeDef pb4 = {0};
+  pb4.Pin  = GPIO_PIN_4;
+  pb4.Mode = GPIO_MODE_INPUT;
+  pb4.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(GPIOB, &pb4);
+
+  /* Both LEDs OFF (active-low: HIGH = OFF) */
+  HAL_GPIO_WritePin(GPIOF, GPIO_PIN_9, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(GPIOF, GPIO_PIN_10, GPIO_PIN_SET);
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
+  #define ENC_SETTLE_MS    25
+  #define ENC_FLASH_MS     80
+  #define ENC_COUNT_MAX    20
+  #define PB_TRIGGER_CNT   5
+  #define PB_ON_MS         1000
+  #define HB_PERIOD_MS     2000
+  #define HB_ON_MS         100
+
   while (1)
   {
-    HAL_Delay(1000);
-    HAL_GPIO_TogglePin(GPIOF,GPIO_PIN_9);
-    HAL_GPIO_TogglePin(GPIOF,GPIO_PIN_10);
+    uint32_t now = HAL_GetTick();
+
+    /* ============================================= */
+    /* 1. Encoder (TIM2, PA0/PA1)                    */
+    /* ============================================= */
+    int32_t raw_curr  = (int32_t)__HAL_TIM_GET_COUNTER(&htim2);
+    int32_t raw_delta = raw_curr - raw_prev;
+    raw_prev = raw_curr;
+
+    if (raw_delta != 0)
+    {
+      pending_delta += raw_delta;
+      last_edge      = now;
+    }
+
+    if (pending_delta != 0 && (now - last_edge >= ENC_SETTLE_MS))
+    {
+      if (pending_delta > 0)
+      {
+        enc_count += pending_delta;
+        while (enc_count > ENC_COUNT_MAX)
+          enc_count -= (ENC_COUNT_MAX + 1);
+
+        char buf[32];
+        int  len = sprintf(buf, "ENC=%ld\r\n", (long)enc_count);
+        HAL_UART_Transmit(&huart4, (uint8_t *)buf, len, 100);
+
+        enc_flash       = 1;
+        enc_flash_start = now;
+      }
+      pending_delta = 0;
+    }
+
+    /* ============================================= */
+    /* 2. Photoelectric sensor (PB4, falling edge)   */
+    /* ============================================= */
+    uint8_t pb = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_4);
+    if (pb_last == 1 && pb == 0)  /* falling edge */
+    {
+      pb_count++;
+      {
+        char buf[24];
+        int  len = sprintf(buf, "PB=%ld\r\n", (long)pb_count);
+        HAL_UART_Transmit(&huart4, (uint8_t *)buf, len, 100);
+      }
+      if (pb_count > PB_TRIGGER_CNT)
+      {
+        pb_triggered    = 1;
+        pb_trigger_time = now;
+        pb_count        = 0;
+      }
+    }
+    pb_last = pb;
+
+    /* ============================================= */
+    /* 3. F9 LED (shared: encoder flash / PB trigger)*/
+    /*    PB trigger (1s) takes priority             */
+    /* ============================================= */
+    if (pb_triggered && (now - pb_trigger_time < PB_ON_MS))
+    {
+      HAL_GPIO_WritePin(GPIOF, GPIO_PIN_9, GPIO_PIN_RESET);
+    }
+    else if (pb_triggered)
+    {
+      pb_triggered = 0;
+      HAL_GPIO_WritePin(GPIOF, GPIO_PIN_9, GPIO_PIN_SET);
+    }
+    else if (enc_flash && (now - enc_flash_start < ENC_FLASH_MS))
+    {
+      HAL_GPIO_WritePin(GPIOF, GPIO_PIN_9, GPIO_PIN_RESET);
+    }
+    else
+    {
+      enc_flash = 0;
+      HAL_GPIO_WritePin(GPIOF, GPIO_PIN_9, GPIO_PIN_SET);
+    }
+
+    /* ============================================= */
+    /* 4. F10 heartbeat (100ms ON every 2s)          */
+    /* ============================================= */
+    if (now - hb_timer >= HB_PERIOD_MS)
+    {
+      HAL_GPIO_WritePin(GPIOF, GPIO_PIN_10, GPIO_PIN_RESET);
+      hb_on       = 1;
+      hb_on_start = now;
+      hb_timer    = now;
+    }
+    if (hb_on && (now - hb_on_start >= HB_ON_MS))
+    {
+      HAL_GPIO_WritePin(GPIOF, GPIO_PIN_10, GPIO_PIN_SET);
+      hb_on = 0;
+    }
+
+    HAL_Delay(10);
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
